@@ -1,0 +1,443 @@
+        st.info("🎉 Nenhum exame pendente no momento!")
+        return
+    
+    # Lista de exames
+    for exam in exams.data:
+        created_date = datetime.fromisoformat(exam['created_at'])
+        age_hours = (datetime.now() - created_date).total_seconds() / 3600
+        
+        # Destacar urgentes
+        if age_hours > 48:
+            border_color = "red"
+            urgency = "🔴 URGENTE"
+        elif age_hours > 24:
+            border_color = "orange"
+            urgency = "🟡 Atenção"
+        else:
+            border_color = "green"
+            urgency = "🟢 Normal"
+        
+        with st.container(border=True):
+            col1, col2, col3 = st.columns([3, 1, 1])
+            
+            with col1:
+                st.write(f"### {exam['patient_name']} | {exam['exam_type']}")
+                st.write(f"**Criado há:** {format_time_ago(created_date)} | {urgency}")
+                st.write(f"**Descrição:** {exam['clinical_description']}")
+            
+            with col2:
+                st.metric("Imagens", exam['image_count'])
+                st.write(f"{exam['total_size_mb']} MB")
+            
+            with col3:
+                if st.button("📝 Laudar", key=f"start_{exam['id']}", 
+                            use_container_width=True):
+                    st.session_state.current_exam = exam['id']
+                    
+                    # Atualizar status e atribuir médico
+                    if exam['status'] == 'pending':
+                        supabase.table('exams').update({
+                            'status': 'in_progress',
+                            'assigned_doctor_id': st.session_state.user.id,
+                            'assigned_at': datetime.now().isoformat()
+                        }).eq('id', exam['id']).execute()
+                        
+                        log_audit('START_REPORT', st.session_state.user.id, exam['id'])
+                    
+                    st.rerun()
+    
+    # Editor de Laudo (se exame selecionado)
+    if 'current_exam' in st.session_state:
+        show_report_editor()
+6.8 Editor de Laudo
+pythondef show_report_editor():
+    exam_id = st.session_state.current_exam
+    
+    # Buscar dados do exame
+    exam = supabase.table('exams').select('*').eq('id', exam_id).single().execute()
+    exam_data = exam.data
+    
+    st.divider()
+    st.subheader("📝 Editor de Laudo")
+    
+    # Layout em duas colunas
+    col_left, col_right = st.columns([1, 1])
+    
+    with col_left:
+        st.write("### 🖼️ Imagens do Exame")
+        
+        # Carregar imagens do Supabase Storage
+        try:
+            images = load_exam_images(exam_data['storage_path'])
+            
+            if images:
+                # Navegação entre imagens
+                current_img_idx = st.session_state.get('current_img_idx', 0)
+                
+                st.image(images[current_img_idx], use_container_width=True)
+                
+                col1, col2, col3 = st.columns([1, 2, 1])
+                with col1:
+                    if st.button("⬅️ Anterior") and current_img_idx > 0:
+                        st.session_state.current_img_idx = current_img_idx - 1
+                        st.rerun()
+                
+                with col2:
+                    st.write(f"Imagem {current_img_idx + 1} de {len(images)}")
+                
+                with col3:
+                    if st.button("Próxima ➡️") and current_img_idx < len(images) - 1:
+                        st.session_state.current_img_idx = current_img_idx + 1
+                        st.rerun()
+                
+                # Thumbnails
+                st.write("---")
+                thumb_cols = st.columns(min(len(images), 5))
+                for idx, img in enumerate(images[:5]):
+                    with thumb_cols[idx]:
+                        if st.button("📷", key=f"thumb_{idx}"):
+                            st.session_state.current_img_idx = idx
+                            st.rerun()
+            else:
+                st.warning("Nenhuma imagem disponível")
+        
+        except Exception as e:
+            st.error(f"Erro ao carregar imagens: {str(e)}")
+        
+        # Informações do exame
+        st.write("---")
+        st.write("### 📋 Informações do Exame")
+        st.write(f"**Paciente:** {exam_data['patient_name']}")
+        st.write(f"**CPF:** {mask_cpf(exam_data['patient_cpf'])}")
+        st.write(f"**Tipo:** {exam_data['exam_type']}")
+        st.write(f"**Descrição Clínica:** {exam_data['clinical_description']}")
+    
+    with col_right:
+        st.write("### ✍️ Laudo Médico")
+        
+        # Verificar se já existe laudo draft
+        existing_report = supabase.table('reports').select('*').eq(
+            'exam_id', exam_id
+        ).eq('doctor_id', st.session_state.user.id).execute()
+        
+        current_text = ""
+        report_id = None
+        
+        if existing_report.data:
+            current_text = existing_report.data[0]['report_text']
+            report_id = existing_report.data[0]['id']
+            st.info(f"📝 Editando laudo - Versão {existing_report.data[0]['version']}")
+        
+        # Templates
+        with st.expander("📑 Templates de Laudo"):
+            templates = get_report_templates(exam_data['exam_type'])
+            selected_template = st.selectbox("Escolha um template", templates.keys())
+            if st.button("Aplicar Template"):
+                current_text = templates[selected_template]
+                st.rerun()
+        
+        # Editor
+        report_text = st.text_area(
+            "Texto do Laudo",
+            value=current_text,
+            height=400,
+            help="Use Markdown para formatação"
+        )
+        
+        # Preview
+        with st.expander("👁️ Preview do Laudo"):
+            st.markdown(report_text)
+        
+        # Ações
+        col1, col2, col3 = st.columns(3)
+        
+        with col1:
+            if st.button("💾 Salvar Rascunho", use_container_width=True):
+                save_report_draft(exam_id, report_id, report_text)
+                st.success("Rascunho salvo!")
+        
+        with col2:
+            if st.button("✅ Finalizar Laudo", use_container_width=True):
+                if len(report_text.strip()) < 50:
+                    st.error("Laudo muito curto!")
+                else:
+                    finalize_report(exam_id, report_id, report_text)
+                    st.success("✅ Laudo finalizado!")
+                    st.balloons()
+                    del st.session_state.current_exam
+                    time.sleep(2)
+                    st.rerun()
+        
+        with col3:
+            if st.button("❌ Cancelar", use_container_width=True):
+                del st.session_state.current_exam
+                st.rerun()
+6.9 Página LGPD (Meus Dados)
+pythondef show_lgpd_data_page():
+    st.subheader("🔒 Meus Dados - LGPD")
+    
+    st.info(
+        "Conforme a Lei Geral de Proteção de Dados (Lei 13.709/2018), "
+        "você tem direito a acessar, corrigir, exportar e excluir seus dados."
+    )
+    
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "Meus Dados", 
+        "Histórico de Acessos", 
+        "Exportar Dados", 
+        "Excluir Conta"
+    ])
+    
+    with tab1:
+        st.write("### 📊 Seus Dados Armazenados")
+        
+        # Buscar dados do usuário
+        profile = supabase.table('profiles').select('*').eq(
+            'id', st.session_state.user.id
+        ).single().execute()
+        
+        user_data = profile.data
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.write("**Informações Pessoais:**")
+            st.write(f"- Nome: {user_data['full_name']}")
+            st.write(f"- Email: {st.session_state.user.email}")
+            st.write(f"- CPF: {mask_cpf(user_data['cpf'])}")
+            st.write(f"- Perfil: {user_data['role']}")
+        
+        with col2:
+            st.write("**Consentimento LGPD:**")
+            if user_data['lgpd_consent']:
+                consent_date = datetime.fromisoformat(user_data['lgpd_consent_date'])
+                st.success(f"✓ Concedido em {consent_date.strftime('%d/%m/%Y')}")
+            else:
+                st.warning("✗ Não concedido")
+        
+        # Estatísticas de dados
+        st.write("---")
+        st.write("### 📈 Volume de Dados")
+        
+        stats = get_user_data_stats(st.session_state.user.id)
+        
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Exames Criados", stats['exams_count'])
+        col2.metric("Laudos Feitos", stats['reports_count'])
+        col3.metric("Storage Usado", f"{stats['storage_mb']:.2f} MB")
+    
+    with tab2:
+        st.write("### 📜 Histórico de Acessos (Últimos 30 dias)")
+        
+        # Buscar logs de auditoria
+        logs = supabase.table('audit_log').select('*').eq(
+            'user_id', st.session_state.user.id
+        ).gte(
+            'timestamp', 
+            (datetime.now() - timedelta(days=30)).isoformat()
+        ).order('timestamp', desc=True).limit(100).execute()
+        
+        if logs.data:
+            # Criar DataFrame
+            df = pd.DataFrame(logs.data)
+            df['timestamp'] = pd.to_datetime(df['timestamp'])
+            df['data'] = df['timestamp'].dt.strftime('%d/%m/%Y')
+            df['hora'] = df['timestamp'].dt.strftime('%H:%M:%S')
+            
+            # Exibir tabela
+            st.dataframe(
+                df[['data', 'hora', 'action', 'ip_address']].rename(columns={
+                    'data': 'Data',
+                    'hora': 'Hora',
+                    'action': 'Ação',
+                    'ip_address': 'IP'
+                }),
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.info("Nenhum acesso registrado nos últimos 30 dias")
+    
+    with tab3:
+        st.write("### 📦 Exportar Todos os Seus Dados")
+        
+        st.write(
+            "Você pode exportar todos os seus dados em formato JSON. "
+            "Isso inclui: perfil, exames, laudos e histórico de acessos."
+        )
+        
+        if st.button("📥 Exportar Dados (JSON)", use_container_width=True):
+            with st.spinner("Preparando exportação..."):
+                export_data = export_user_data(st.session_state.user.id)
+                
+                st.download_button(
+                    label="⬇️ Download JSON",
+                    data=json.dumps(export_data, indent=2, ensure_ascii=False),
+                    file_name=f"meus_dados_{datetime.now().strftime('%Y%m%d')}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
+                
+                log_audit('EXPORT_DATA', st.session_state.user.id)
+                
+                st.success("✅ Dados exportados com sucesso!")
+    
+    with tab4:
+        st.write("### ⚠️ Excluir Minha Conta")
+        
+        st.error(
+            "**ATENÇÃO:** Esta ação é irreversível! "
+            "Todos os seus dados pessoais serão permanentemente excluídos."
+        )
+        
+        st.write("**O que será excluído:**")
+        st.write("- Seus dados de cadastro (nome, email, CPF)")
+        st.write("- Imagens de exames que você enviou")
+        st.write("- Histórico de acessos")
+        
+        st.write("**O que será mantido (anonimizado):**")
+        st.write("- Laudos médicos (obrigação legal - CFM)")
+        st.write("- Estatísticas agregadas do sistema")
+        
+        st.write("---")
+        
+        with st.form("delete_account_form"):
+            st.write("Para confirmar, digite sua senha:")
+            password = st.text_input("Senha", type="password")
+            
+            confirm = st.checkbox(
+                "Confirmo que li e entendo que esta ação é irreversível"
+            )
+            
+            submitted = st.form_submit_button(
+                "🗑️ EXCLUIR MINHA CONTA PERMANENTEMENTE",
+                type="primary"
+            )
+            
+            if submitted:
+                if not confirm:
+                    st.error("Você precisa confirmar a exclusão")
+                elif not password:
+                    st.error("Digite sua senha para confirmar")
+                else:
+                    try:
+                        # Verificar senha
+                        supabase.auth.sign_in_with_password({
+                            "email": st.session_state.user.email,
+                            "password": password
+                        })
+                        
+                        # Executar exclusão
+                        delete_user_account(st.session_state.user.id)
+                        
+                        st.success("Conta excluída com sucesso. Você será desconectado.")
+                        time.sleep(3)
+                        
+                        supabase.auth.sign_out()
+                        st.session_state.clear()
+                        st.rerun()
+                        
+                    except Exception as e:
+                        st.error("Senha incorreta ou erro na exclusão")
+6.10 Dashboard de Auditoria (Admin)
+pythondef show_audit_dashboard():
+    st.title("🔍 Dashboard de Auditoria")
+    
+    # Verificar se é admin
+    profile = supabase.table('profiles').select('role').eq(
+        'id', st.session_state.user.id
+    ).single().execute()
+    
+    if profile.data['role'] != 'admin':
+        st.error("Acesso negado. Apenas administradores podem acessar esta página.")
+        return
+    
+    # Filtros
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        date_range = st.date_input(
+            "Período",
+            value=(datetime.now() - timedelta(days=7), datetime.now())
+        )
+    
+    with col2:
+        action_filter = st.multiselect(
+            "Ações",
+            options=[
+                'LOGIN_SUCCESS', 'LOGIN_FAILED', 'UPLOAD_EXAM', 
+                'CREATE_REPORT', 'EDIT_REPORT', 'BACKUP_TO_DRIVE',
+                'EXPORT_DATA', 'DELETE_ACCOUNT'
+            ]
+        )
+    
+    with col3:
+        # Buscar usuários
+        users = supabase.table('profiles').select('id, full_name, email').execute()
+        user_options = {f"{u['full_name']} ({u['email']})": u['id'] for u in users.data}
+        selected_user = st.selectbox("Usuário", ["Todos"] + list(user_options.keys()))
+    
+    with col4:
+        st.write("")  # spacing
+        if st.button("🔄 Atualizar"):
+            st.rerun()
+    
+    # Buscar logs
+    query = supabase.table('audit_log').select(
+        '*, profiles(full_name, email)'
+    )
+    
+    if len(date_range) == 2:
+        query = query.gte('timestamp', date_range[0].isoformat())
+        query = query.lte('timestamp', date_range[1].isoformat())
+    
+    if action_filter:
+        query = query.in_('action', action_filter)
+    
+    if selected_user != "Todos":
+        user_id = user_options[selected_user]
+        query = query.eq('user_id', user_id)
+    
+    logs = query.order('timestamp', desc=True).limit(1000).execute()
+    
+    # Métricas
+    if logs.data:
+        st.write("### 📊 Métricas do Período")
+        
+        df = pd.DataFrame(logs.data)
+        
+        col1, col2, col3, col4 = st.columns(4)
+        
+        col1.metric("Total de Eventos", len(df))
+        col2.metric("Usuários Únicos", df['user_id'].nunique())
+        col3.metric("Logins", len(df[df['action'] == 'LOGIN_SUCCESS']))
+        col4.metric("Falhas de Login", len(df[df['action'] == 'LOGIN_FAILED']))
+        
+        # Gráficos
+        st.write("---")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.write("#### Ações por Tipo")
+            action_counts = df['action'].value_counts()
+            st.bar_chart(action_counts)
+        
+        with col2:
+            st.write("#### Atividade por Hora")
+            df['timestamp'] = pd.to_datetime(df['timestamp'])
+            df['hour'] = df['timestamp'].dt.hour
+            hourly = df.groupby('hour').size()
+            st.line_chart(hourly)
+        
+        # Tabela de logs
+        st.write("---")
+        st.write("### 📜 Logs Detalhados")
+        
+        display_df = df[['timestamp', 'action', 'profiles', 'ip_address']].copy()
+        display_df['user'] = display_df['profiles'].apply(
+            lambda x: f"{x['full_name']} ({x['email']})" if x else "N/A"
+        )
+        display_df['timestamp'] = pd.to_datetime(display_df['timestamp']).dt.strftime('%d/%m/%Y %H:%M:%S')
+       
+(Content truncated due to size limit. Use page ranges or line ranges to read remaining content)

@@ -1,0 +1,18 @@
+[server]
+maxUploadSize = 10
+enableXsrfProtection = true
+enableCORS = false
+enableWebsocketCompression = true
+
+[theme]
+primaryColor = "#0066cc"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f0f2f6"
+textColor = "#262730"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = false
